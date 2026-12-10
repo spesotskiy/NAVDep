@@ -6,14 +6,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 )
-
-// keyPattern is a lowercase type prefix plus a numeric id, as in c12 or t81.
-var keyPattern = regexp.MustCompile(`^[` + prefixLetters + `][0-9]+$`)
 
 // Summary is the short result of a build.
 type Summary struct {
@@ -69,11 +65,23 @@ type Graph struct {
 // CanonicalKey returns the lowercase object key, or false when raw is not a
 // type prefix plus an id.
 func CanonicalKey(raw string) (string, bool) {
-	key := strings.ToLower(strings.TrimSpace(raw))
-	if !keyPattern.MatchString(key) {
+	key := strings.TrimSpace(raw)
+	if len(key) < 2 {
 		return "", false
 	}
-	return key, true
+	prefix, ok := prefixByte(key[0])
+	if !ok {
+		return "", false
+	}
+	for i := 1; i < len(key); i++ {
+		if key[i] < '0' || key[i] > '9' {
+			return "", false
+		}
+	}
+	if key[0] == prefix[0] {
+		return key, true
+	}
+	return prefix + key[1:], true
 }
 
 // Build catalogs NAV object text files in folder (top level only) and returns
@@ -96,19 +104,19 @@ func Build(folder string) (*Graph, Summary, error) {
 	if !info.IsDir() {
 		return nil, Summary{}, fmt.Errorf("not a folder: %s", folder)
 	}
-	cat, warnings, err := ReadCatalog(folder)
+	cat, indexed, warnings, err := scanCatalog(folder, true)
 	if err != nil {
 		return nil, Summary{}, err
 	}
 	g := &Graph{
-		callers: map[string]map[string]struct{}{},
+		callers: make(map[string]map[string]struct{}, len(cat.Objects)),
 		names:   make(map[string]string, len(cat.Objects)),
 		catalog: cat,
 	}
 	for key, obj := range cat.Objects {
 		g.names[key] = obj.Name
 	}
-	links, names := g.indexRefs()
+	links, names := g.indexRefs(indexed)
 	return g, Summary{
 		Objects:         len(cat.Objects),
 		Unresolved:      unresolvedCount(names),
@@ -118,30 +126,39 @@ func Build(folder string) (*Graph, Summary, error) {
 	}, nil
 }
 
-// indexRefs scans each cataloged object's source and records its compile-time references.
-func (g *Graph) indexRefs() (links int, names []UnresolvedName) {
-	keys := make([]string, 0, len(g.catalog.Objects))
-	for key := range g.catalog.Objects {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	ambiguous := ambiguousNames(g.catalog)
-	hits := map[string]*unresolvedHit{}
-	for _, key := range keys {
-		obj := g.catalog.Objects[key]
-		text := obj.source
-		obj.source = ""
-		g.catalog.Objects[key] = obj
-		for _, ref := range ExtractRefs(text) {
-			callee, ok := resolveRef(g.catalog, ref)
-			if !ok {
-				recordUnresolved(hits, ambiguous, ref, obj.Key)
+// indexRefs resolves the compile-time references extracted for each cataloged object.
+func (g *Graph) indexRefs(indexed []indexedObject) (links int, names []UnresolvedName) {
+	sort.Slice(indexed, func(i, j int) bool {
+		return indexed[i].key < indexed[j].key
+	})
+	hits := map[nameKey]*unresolvedHit{}
+	for _, item := range indexed {
+		caller := item.key
+		for _, ref := range item.refs {
+			var callee string
+			if ref.Numeric {
+				var ok bool
+				callee, ok = ref.Key()
+				if !ok {
+					continue
+				}
+			} else {
+				name := strings.TrimSpace(ref.Name)
+				if name == "" || ref.Prefix == "" {
+					continue
+				}
+				lower := strings.ToLower(name)
+				hit, ok := g.catalog.lookupNameLower(ref.Prefix, lower)
+				if !ok || hit.ambiguous {
+					recordUnresolved(hits, ref.Prefix, name, lower, hit.ambiguous, caller)
+					continue
+				}
+				callee = hit.key
+			}
+			if callee == caller {
 				continue
 			}
-			if callee == obj.Key {
-				continue
-			}
-			if g.addCaller(callee, obj.Key) {
+			if g.addCaller(callee, caller) {
 				links++
 			}
 		}
@@ -156,37 +173,16 @@ type unresolvedHit struct {
 	callers map[string]struct{}
 }
 
-func ambiguousNames(cat *Catalog) map[string]struct{} {
-	counts := map[string]int{}
-	for _, obj := range cat.Objects {
-		counts[obj.Prefix+"\x00"+strings.ToLower(obj.Name)]++
-	}
-	ambiguous := map[string]struct{}{}
-	for id, n := range counts {
-		if n > 1 {
-			ambiguous[id] = struct{}{}
-		}
-	}
-	return ambiguous
-}
-
-func recordUnresolved(hits map[string]*unresolvedHit, ambiguous map[string]struct{}, ref Ref, caller string) {
-	if ref.Numeric {
-		return
-	}
-	name := strings.TrimSpace(ref.Name)
-	if name == "" || ref.Prefix == "" {
-		return
-	}
-	id := ref.Prefix + "\x00" + strings.ToLower(name)
+func recordUnresolved(hits map[nameKey]*unresolvedHit, prefix, name, lower string, ambiguous bool, caller string) {
+	id := nameKey{prefix: prefix, name: lower}
 	hit := hits[id]
 	if hit == nil {
 		reason := "missing"
-		if _, ok := ambiguous[id]; ok {
+		if ambiguous {
 			reason = "ambiguous"
 		}
 		hit = &unresolvedHit{
-			prefix:  ref.Prefix,
+			prefix:  prefix,
 			name:    name,
 			reason:  reason,
 			callers: map[string]struct{}{},
@@ -196,7 +192,7 @@ func recordUnresolved(hits map[string]*unresolvedHit, ambiguous map[string]struc
 	hit.callers[caller] = struct{}{}
 }
 
-func unresolvedList(hits map[string]*unresolvedHit) []UnresolvedName {
+func unresolvedList(hits map[nameKey]*unresolvedHit) []UnresolvedName {
 	out := make([]UnresolvedName, 0, len(hits))
 	for _, hit := range hits {
 		callers := make([]string, 0, len(hit.callers))
@@ -380,14 +376,6 @@ func WriteUnresolvedLog(dir, folder string, sum Summary) (string, error) {
 		return "", err
 	}
 	return path, nil
-}
-
-// resolveRef turns a numeric reference into its key, or a name into a catalog key.
-func resolveRef(cat *Catalog, ref Ref) (string, bool) {
-	if ref.Numeric {
-		return ref.Key()
-	}
-	return cat.ResolveName(ref.Prefix, ref.Name)
 }
 
 // addCaller records caller as a dependent of callee. It reports whether the edge is new.

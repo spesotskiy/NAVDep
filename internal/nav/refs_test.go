@@ -371,3 +371,14 @@ func TestExtractRefsEmptyAndNoise(t *testing.T) {
 		t.Fatalf("bom = %#v", got)
 	}
 }
+
+func TestExtractRefsEdgeCases(t *testing.T) {
+	text := "éCodeunit 12\nCodeunité 13\n" +
+		"<REPORT XMLNS=\"http://example.com\">\n" +
+		"TableData TEMPORARY Record Customer;\n" +
+		"SourceField=MyVar::Code;\n" +
+		"CaptionML=ENU=VariableName=Customer;;\n" +
+		"SourceField=Customer::No.;\n" +
+		"VariableName=MyVar;\n"
+	assertRefs(t, text, nameRef("t", "Customer"))
+}

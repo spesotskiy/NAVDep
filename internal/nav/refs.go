@@ -1,6 +1,7 @@
 package nav
 
 import (
+	"bytes"
 	"strconv"
 	"strings"
 	"unicode"
@@ -27,48 +28,33 @@ func (r Ref) Key() (string, bool) {
 	return r.Prefix + strconv.Itoa(r.ID), true
 }
 
-type typeWord struct {
-	word       string
-	prefix     string
-	glued      bool // Table18, Page22: the id may sit against the keyword
-	numberOnly bool
-}
+// asciiIdentTable classifies ASCII bytes:
+//
+//	0: non-identifier
+//	1: ASCII letter A-Z, a-z
+//	2: ASCII digit 0-9
+//	3: underscore '_'
+var asciiIdentTable [256]uint8
 
-// typeWords are the C/AL keywords that introduce an object reference.
-// glued allows the property spelling Table18, Page22, and Form21.
-// numberOnly keeps Table from accepting a name; SourceTable carries an id.
-var typeWords = []typeWord{
-	{word: "dataport", prefix: "d", glued: true},
-	{word: "codeunit", prefix: "c"},
-	{word: "xmlport", prefix: "x"},
-	{word: "record", prefix: "t"},
-	{word: "report", prefix: "r"},
-	{word: "query", prefix: "q"},
-	{word: "page", prefix: "p", glued: true},
-	{word: "form", prefix: "f", glued: true},
-	{word: "table", prefix: "t", glued: true, numberOnly: true},
-}
-
-// Keyword lists grouped by first letter. Matching still uses keywordEnd, so a
-// shorter word is not taken when a longer one continues the identifier.
-var (
-	proseByLetter     [26][]string
-	symbolsByLetter   [26][]objectType
-	typeWordsByLetter [26][]typeWord
-)
+// keywordFirstLetter marks ASCII letters that can begin any keyword handled by
+// the single-pass scanner (prose properties, TextConst, TableData, RDLC tag,
+// SourceField, ObjectType, TableNo, TableRelation, :: symbols, and type words).
+var keywordFirstLetter [256]bool
 
 func init() {
-	for _, name := range proseProperties {
-		proseByLetter[letterIndex(name[0])] = append(proseByLetter[letterIndex(name[0])], name)
+	for b := 'a'; b <= 'z'; b++ {
+		asciiIdentTable[b] = 1
 	}
-	for _, typ := range objectTypes {
-		if typ.Symbol == "" {
-			continue
-		}
-		symbolsByLetter[letterIndex(typ.Symbol[0])] = append(symbolsByLetter[letterIndex(typ.Symbol[0])], typ)
+	for b := 'A'; b <= 'Z'; b++ {
+		asciiIdentTable[b] = 1
 	}
-	for _, spec := range typeWords {
-		typeWordsByLetter[letterIndex(spec.word[0])] = append(typeWordsByLetter[letterIndex(spec.word[0])], spec)
+	for b := '0'; b <= '9'; b++ {
+		asciiIdentTable[b] = 2
+	}
+	asciiIdentTable['_'] = 3
+
+	for _, b := range []byte("acdfiopqrstxACDFIOPQRSTX") {
+		keywordFirstLetter[b] = true
 	}
 }
 
@@ -84,105 +70,449 @@ func init() {
 // Each reference is returned once, in source order. A body reference to the
 // object's own id is still returned; dropping self-edges belongs to the graph.
 func ExtractRefs(text string) []Ref {
-	text = strings.TrimPrefix(text, "\uFEFF")
-	text = blankObjectHeader(text)
-	text = maskCommentsAndStrings(text)
-	text = maskProse(text)
-	text = maskRdlcReportTag(text)
-	text = maskTableData(text)
-	c := &collector{}
-	vars := variableNames(text)
-	walkCode(text, func(i int) int {
-		if next, ok := scanAt(text, i, c.add, vars); ok {
-			return next
-		}
-		return i
-	})
-	return c.refs
+	if text == "" {
+		return nil
+	}
+	var c refCollector
+	return extractRefsBytes([]byte(text), &c)
 }
 
-type collector struct {
-	refs []Ref
-	seen map[string]struct{}
+type numRefKey struct {
+	prefix string
+	id     int
 }
 
-func (c *collector) add(r Ref) {
-	r.Prefix = strings.ToLower(r.Prefix)
+type refCollector struct {
+	refs     []Ref
+	seenNum  map[numRefKey]struct{}
+	seenName map[nameKey]struct{}
+}
+
+func (c *refCollector) reset() {
+	c.refs = nil
+	clear(c.seenNum)
+	clear(c.seenName)
+}
+
+func (c *refCollector) add(r Ref) {
 	if r.Prefix == "" {
 		return
 	}
-	var id string
+	if len(r.Prefix) != 1 || r.Prefix[0] < 'a' || r.Prefix[0] > 'z' {
+		r.Prefix = strings.ToLower(r.Prefix)
+	}
 	if r.Numeric {
 		r.Name = ""
-		id = r.Prefix + "#" + strconv.Itoa(r.ID)
-	} else {
-		r.Name = strings.TrimSpace(r.Name)
-		r.ID = 0
-		if r.Name == "" {
+		if c.seenNum == nil {
+			c.seenNum = make(map[numRefKey]struct{}, 16)
+		}
+		k := numRefKey{prefix: r.Prefix, id: r.ID}
+		if _, ok := c.seenNum[k]; ok {
 			return
 		}
-		id = r.Prefix + "~" + strings.ToLower(r.Name)
-	}
-	if c.seen == nil {
-		c.seen = map[string]struct{}{}
-	}
-	if _, ok := c.seen[id]; ok {
+		c.seenNum[k] = struct{}{}
+		c.refs = append(c.refs, r)
 		return
 	}
-	c.seen[id] = struct{}{}
+	r.Name = strings.TrimSpace(r.Name)
+	r.ID = 0
+	if r.Name == "" {
+		return
+	}
+	if c.seenName == nil {
+		c.seenName = make(map[nameKey]struct{}, 16)
+	}
+	k := nameKey{prefix: r.Prefix, name: strings.ToLower(r.Name)}
+	if _, ok := c.seenName[k]; ok {
+		return
+	}
+	c.seenName[k] = struct{}{}
 	c.refs = append(c.refs, r)
 }
 
-// blankObjectHeader replaces the first OBJECT line with spaces so
+// extractRefsBytes scans buf in-place (mutating buf) and returns the references found.
+func extractRefsBytes(buf []byte, c *refCollector) []Ref {
+	c.reset()
+	if len(buf) >= 3 && buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF {
+		buf = buf[3:]
+	}
+	blankObjectHeaderBytes(buf)
+	buf = maskCommentsAndStringsBytes(buf)
+
+	n := len(buf)
+	var vars map[string]struct{}
+	varsReady := false
+	i := 0
+	for i < n {
+		b := buf[i]
+		if b == '"' {
+			ni, _ := skipQuotedBytes(buf, i)
+			if ni <= i {
+				i++
+			} else {
+				i = ni
+			}
+			continue
+		}
+		if asciiIdentTable[b] != 1 {
+			i++
+			continue
+		}
+		j := i + 1
+		for j < n && asciiIdentTable[buf[j]] == 1 {
+			j++
+		}
+		if !keywordFirstLetter[b] {
+			for j < n && asciiIdentTable[buf[j]] != 0 {
+				j++
+			}
+			i = j
+			continue
+		}
+		followedByDigit := false
+		identContinues := false
+		if j < n {
+			nextB := buf[j]
+			if nextB < utf8.RuneSelf {
+				if nextB >= '0' && nextB <= '9' {
+					followedByDigit = true
+				} else if nextB == '_' {
+					identContinues = true
+				}
+			} else {
+				r, _ := utf8.DecodeRune(buf[j:])
+				if unicode.IsDigit(r) {
+					followedByDigit = true
+				} else if isIdentCont(r) {
+					identContinues = true
+				}
+			}
+		}
+		if identContinues || !atWordStartBytes(buf, i) {
+			for j < n && asciiIdentTable[buf[j]] != 0 {
+				j++
+			}
+			i = j
+			continue
+		}
+		next := dispatchWord(buf, i, j, followedByDigit, c, &vars, &varsReady)
+		if next > i {
+			i = next
+			continue
+		}
+		for j < n && asciiIdentTable[buf[j]] != 0 {
+			j++
+		}
+		i = j
+	}
+	return c.refs
+}
+
+// dispatchWord handles an ASCII-letter word buf[i:j] that begins at a word start.
+// Returns the next index (> i) if handled, or i if the word did not match.
+func dispatchWord(buf []byte, i, j int, followedByDigit bool, c *refCollector, vars *map[string]struct{}, varsReady *bool) int {
+	word := buf[i:j]
+	wlen := j - i
+	first := word[0] | 0x20
+
+	if followedByDigit {
+		switch first {
+		case 't':
+			if wlen == 5 && eqFoldASCIILower(word, "table") {
+				if next, ok := tryTypedMatch(buf, i, j, "t", true, c); ok {
+					return next
+				}
+			}
+		case 'p':
+			if wlen == 4 && eqFoldASCIILower(word, "page") {
+				if next, ok := tryTypedMatch(buf, i, j, "p", false, c); ok {
+					return next
+				}
+			}
+		case 'f':
+			if wlen == 4 && eqFoldASCIILower(word, "form") {
+				if next, ok := tryTypedMatch(buf, i, j, "f", false, c); ok {
+					return next
+				}
+			}
+		case 'd':
+			if wlen == 8 && eqFoldASCIILower(word, "dataport") {
+				if next, ok := tryTypedMatch(buf, i, j, "d", false, c); ok {
+					return next
+				}
+			}
+		}
+		return i
+	}
+
+	switch first {
+	case 'a':
+		switch wlen {
+		case 9:
+			if eqFoldASCIILower(word, "abouttext") {
+				return tryProseAfter(buf, i, j)
+			}
+		case 10:
+			if eqFoldASCIILower(word, "abouttitle") {
+				return tryProseAfter(buf, i, j)
+			}
+		case 11:
+			if eqFoldASCIILower(word, "abouttextml") {
+				return tryProseAfter(buf, i, j)
+			}
+		case 12:
+			if eqFoldASCIILower(word, "abouttitleml") {
+				return tryProseAfter(buf, i, j)
+			}
+		case 21:
+			if eqFoldASCIILower(word, "additionalsearchterms") {
+				return tryProseAfter(buf, i, j)
+			}
+		case 23:
+			if eqFoldASCIILower(word, "additionalsearchtermsml") {
+				return tryProseAfter(buf, i, j)
+			}
+		}
+	case 'c':
+		switch wlen {
+		case 7:
+			if eqFoldASCIILower(word, "caption") {
+				return tryProseAfter(buf, i, j)
+			}
+		case 8:
+			if eqFoldASCIILower(word, "codeunit") {
+				return trySymbolOrTyped(buf, i, j, "c", c)
+			}
+		case 9:
+			if eqFoldASCIILower(word, "captionml") {
+				return tryProseAfter(buf, i, j)
+			}
+		}
+	case 'd':
+		switch wlen {
+		case 8:
+			if (word[4] | 0x20) == 'p' {
+				if eqFoldASCIILower(word, "dataport") {
+					return trySymbolOrTyped(buf, i, j, "d", c)
+				}
+			} else if (word[4] | 0x20) == 'b' {
+				if eqFoldASCIILower(word, "database") {
+					if next, ok := trySymbolAfter(buf, j, "t", c); ok {
+						return next
+					}
+				}
+			}
+		case 11:
+			if eqFoldASCIILower(word, "description") {
+				return tryProseAfter(buf, i, j)
+			}
+		case 13:
+			if eqFoldASCIILower(word, "descriptionml") {
+				return tryProseAfter(buf, i, j)
+			}
+		}
+	case 'f':
+		if wlen == 4 && eqFoldASCIILower(word, "form") {
+			return trySymbolOrTyped(buf, i, j, "f", c)
+		}
+	case 'i':
+		switch wlen {
+		case 17:
+			if eqFoldASCIILower(word, "instructionaltext") {
+				return tryProseAfter(buf, i, j)
+			}
+		case 19:
+			if eqFoldASCIILower(word, "instructionaltextml") {
+				return tryProseAfter(buf, i, j)
+			}
+		}
+	case 'o':
+		switch wlen {
+		case 10:
+			if eqFoldASCIILower(word, "objecttype") {
+				if next, ok := tryEventAfter(buf, i, j, c); ok {
+					return next
+				}
+			}
+		case 12:
+			if eqFoldASCIILower(word, "optionstring") {
+				return tryProseAfter(buf, i, j)
+			}
+		case 13:
+			if eqFoldASCIILower(word, "optioncaption") {
+				return tryProseAfter(buf, i, j)
+			}
+		case 15:
+			if eqFoldASCIILower(word, "optioncaptionml") {
+				return tryProseAfter(buf, i, j)
+			}
+		}
+	case 'p':
+		switch wlen {
+		case 4:
+			if eqFoldASCIILower(word, "page") {
+				return trySymbolOrTyped(buf, i, j, "p", c)
+			}
+		case 24:
+			if eqFoldASCIILower(word, "promotedactioncategories") {
+				return tryProseAfter(buf, i, j)
+			}
+		case 26:
+			if eqFoldASCIILower(word, "promotedactioncategoriesml") {
+				return tryProseAfter(buf, i, j)
+			}
+		}
+	case 'q':
+		if wlen == 5 && eqFoldASCIILower(word, "query") {
+			return trySymbolOrTyped(buf, i, j, "q", c)
+		}
+	case 'r':
+		switch wlen {
+		case 6:
+			if (word[2] | 0x20) == 'c' {
+				if eqFoldASCIILower(word, "record") {
+					if next, ok := tryTypedMatch(buf, i, j, "t", false, c); ok {
+						return next
+					}
+				}
+			} else if (word[2] | 0x20) == 'p' {
+				if eqFoldASCIILower(word, "report") {
+					// Ignore the embedded RDLC layout tag <Report xmlns= so Report is not
+					// read as a report named xmlns.
+					const rdlcTag = "<report xmlns="
+					if i > 0 && buf[i-1] == '<' && i-1+len(rdlcTag) <= len(buf) && eqFoldASCIIBytes(buf[i-1:i-1+len(rdlcTag)], rdlcTag) {
+						blankSpan(buf, i-1, i-1+len(rdlcTag))
+						return i - 1 + len(rdlcTag)
+					}
+					return trySymbolOrTyped(buf, i, j, "r", c)
+				}
+			}
+		case 20:
+			if eqFoldASCIILower(word, "requestfilterheading") {
+				return tryProseAfter(buf, i, j)
+			}
+		case 22:
+			if eqFoldASCIILower(word, "requestfilterheadingml") {
+				return tryProseAfter(buf, i, j)
+			}
+		}
+	case 's':
+		if wlen == 11 && eqFoldASCIILower(word, "sourcefield") {
+			return trySourceFieldAfter(buf, i, j, c, vars, varsReady)
+		}
+	case 't':
+		switch wlen {
+		case 5:
+			if eqFoldASCIILower(word, "table") {
+				if next, ok := tryTypedMatch(buf, i, j, "t", true, c); ok {
+					return next
+				}
+			}
+		case 7:
+			if (word[1] | 0x20) == 'o' {
+				if eqFoldASCIILower(word, "tooltip") {
+					return tryProseAfter(buf, i, j)
+				}
+			} else if (word[1] | 0x20) == 'a' {
+				if eqFoldASCIILower(word, "tableno") {
+					if next, ok := tryTableNoAfter(buf, i, j, c); ok {
+						return next
+					}
+				}
+			}
+		case 9:
+			switch word[1] | 0x20 {
+			case 'o':
+				if eqFoldASCIILower(word, "tooltipml") {
+					return tryProseAfter(buf, i, j)
+				}
+			case 'e':
+				if eqFoldASCIILower(word, "textconst") {
+					end := skipToSemicolonBytes(buf, j)
+					blankSpan(buf, i, end)
+					return end
+				}
+			case 'a':
+				if eqFoldASCIILower(word, "tabledata") {
+					span := tableDataSpanEndBytes(buf, j)
+					if span > i {
+						blankSpan(buf, i, span)
+						return span
+					}
+				}
+			}
+		case 13:
+			if eqFoldASCIILower(word, "tablerelation") {
+				if next, ok := tryRelationAfter(buf, i, j, c); ok {
+					return next
+				}
+			}
+		}
+	case 'x':
+		if wlen == 7 && eqFoldASCIILower(word, "xmlport") {
+			return trySymbolOrTyped(buf, i, j, "x", c)
+		}
+	}
+	return i
+}
+
+// blankObjectHeaderBytes replaces the first OBJECT line with spaces in-place so
 // "OBJECT Codeunit 12 Name" is not a reference to c12.
-func blankObjectHeader(text string) string {
+func blankObjectHeaderBytes(buf []byte) {
 	lineStart := 0
-	for lineStart < len(text) {
-		rel := strings.IndexByte(text[lineStart:], '\n')
-		lineEnd := len(text)
-		next := len(text)
+	for lineStart < len(buf) {
+		rel := bytes.IndexByte(buf[lineStart:], '\n')
+		lineEnd := len(buf)
+		next := len(buf)
 		if rel >= 0 {
 			lineEnd = lineStart + rel
 			next = lineEnd + 1
 		}
-		trimmed := strings.TrimSpace(strings.TrimPrefix(text[lineStart:lineEnd], "\uFEFF"))
-		if trimmed == "" {
+		line := buf[lineStart:lineEnd]
+		if len(line) >= 3 && line[0] == 0xEF && line[1] == 0xBB && line[2] == 0xBF {
+			line = line[3:]
+		}
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 {
 			if rel < 0 {
-				return text
+				return
 			}
 			lineStart = next
 			continue
 		}
-		if !isObjectLine(trimmed) {
-			return text
+		if !isObjectLineBytes(trimmed) {
+			return
 		}
-		buf := []byte(text)
 		for i := lineStart; i < lineEnd; i++ {
 			buf[i] = ' '
 		}
-		return string(buf)
+		return
 	}
-	return text
 }
 
-// maskCommentsAndStrings drops // comments and single-quoted strings.
+// maskCommentsAndStringsBytes drops // comments and single-quoted strings in-place.
 // Double-quoted identifiers are copied through, including doubled quotes.
-func maskCommentsAndStrings(text string) string {
-	var b strings.Builder
-	b.Grow(len(text))
+func maskCommentsAndStringsBytes(buf []byte) []byte {
+	n := len(buf)
+	w := 0
 	i := 0
-	for i < len(text) {
-		if text[i] == '/' && i+1 < len(text) && text[i+1] == '/' {
-			for i < len(text) && text[i] != '\n' {
-				i++
+	for i < n {
+		c := buf[i]
+		if c == '/' && i+1 < n && buf[i+1] == '/' {
+			i += 2
+			rel := bytes.IndexByte(buf[i:], '\n')
+			if rel < 0 {
+				i = n
+			} else {
+				i += rel
 			}
 			continue
 		}
-		if text[i] == '\'' {
+		if c == '\'' {
 			i++
-			for i < len(text) && text[i] != '\n' {
-				if text[i] == '\'' {
-					if i+1 < len(text) && text[i+1] == '\'' {
+			for i < n && buf[i] != '\n' {
+				if buf[i] == '\'' {
+					if i+1 < n && buf[i+1] == '\'' {
 						i += 2
 						continue
 					}
@@ -191,125 +521,71 @@ func maskCommentsAndStrings(text string) string {
 				}
 				i++
 			}
-			b.WriteByte(' ')
+			buf[w] = ' '
+			w++
 			continue
 		}
-		if text[i] == '"' {
-			b.WriteByte('"')
+		if c == '"' {
+			start := i
 			i++
-			for i < len(text) && text[i] != '\n' {
-				if text[i] == '"' {
-					if i+1 < len(text) && text[i+1] == '"' {
-						b.WriteString(`""`)
+			for i < n && buf[i] != '\n' {
+				if buf[i] == '"' {
+					if i+1 < n && buf[i+1] == '"' {
 						i += 2
 						continue
 					}
-					b.WriteByte('"')
 					i++
 					break
 				}
-				b.WriteByte(text[i])
 				i++
 			}
+			if w != start {
+				copy(buf[w:], buf[start:i])
+			}
+			w += i - start
 			continue
 		}
-		b.WriteByte(text[i])
+		start := i
 		i++
+		for i < n {
+			b := buf[i]
+			if b == '\'' || b == '"' || (b == '/' && i+1 < n && buf[i+1] == '/') {
+				break
+			}
+			i++
+		}
+		if w != start {
+			copy(buf[w:], buf[start:i])
+		}
+		w += i - start
 	}
-	return b.String()
+	return buf[:w]
 }
 
-// proseProperties are object properties whose values are display text.
-// Longer names come first so CaptionML is tried before Caption.
-var proseProperties = []string{
-	"promotedactioncategoriesml",
-	"additionalsearchtermsml",
-	"requestfilterheadingml",
-	"instructionaltextml",
-	"optioncaptionml",
-	"abouttitleml",
-	"abouttextml",
-	"descriptionml",
-	"tooltipml",
-	"captionml",
-	"promotedactioncategories",
-	"additionalsearchterms",
-	"requestfilterheading",
-	"instructionaltext",
-	"optioncaption",
-	"abouttitle",
-	"abouttext",
-	"description",
-	"optionstring",
-	"tooltip",
-	"caption",
-}
-
-// maskProse blanks tooltips, captions, descriptions, option text, and TextConst values.
-// Those are hardcoded display text, not compile-time object references.
-func maskProse(text string) string {
-	buf := []byte(text)
-	walkCode(text, func(i int) int {
-		if end, ok := proseSpan(text, i); ok {
-			blankSpan(buf, i, end)
-			return end
-		}
-		if end, ok := textConstSpan(text, i); ok {
-			blankSpan(buf, i, end)
-			return end
-		}
+func tryProseAfter(buf []byte, i, end int) int {
+	j := skipHSpaceBytes(buf, end)
+	if j >= len(buf) || buf[j] != '=' {
 		return i
-	})
-	return string(buf)
+	}
+	to := skipProseValueBytes(buf, j+1)
+	blankSpan(buf, i, to)
+	return to
 }
 
-func proseSpan(s string, i int) (int, bool) {
-	end, ok := matchProseKeyword(s, i)
-	if !ok {
-		return i, false
-	}
-	j := skipHSpace(s, end)
-	if j >= len(s) || s[j] != '=' {
-		return i, false
-	}
-	return skipProseValue(s, j+1), true
-}
-
-func matchProseKeyword(s string, i int) (int, bool) {
-	if i >= len(s) {
-		return i, false
-	}
-	idx := letterIndex(s[i])
-	if idx < 0 {
-		return i, false
-	}
-	best := -1
-	for _, name := range proseByLetter[idx] {
-		end, ok := keywordEnd(s, i, name, false)
-		if ok && end > best {
-			best = end
-		}
-	}
-	if best < 0 {
-		return i, false
-	}
-	return best, true
-}
-
-func skipProseValue(s string, i int) int {
-	i = skipSpace(s, i)
+func skipProseValueBytes(s []byte, i int) int {
+	i = skipSpaceBytes(s, i)
 	if i < len(s) && s[i] == '[' {
-		i = skipBrackets(s, i)
-		i = skipHSpace(s, i)
+		i = skipBracketsBytes(s, i)
+		i = skipHSpaceBytes(s, i)
 		if i < len(s) && s[i] == ';' {
 			i++
 		}
 		return i
 	}
-	return skipToSemicolon(s, i)
+	return skipToSemicolonBytes(s, i)
 }
 
-func skipBrackets(s string, i int) int {
+func skipBracketsBytes(s []byte, i int) int {
 	if i >= len(s) || s[i] != '[' {
 		return i
 	}
@@ -317,13 +593,13 @@ func skipBrackets(s string, i int) int {
 	for i < len(s) {
 		switch s[i] {
 		case '"':
-			_, ni, ok := readQuoted(s, i)
+			ni, ok := skipQuotedBytes(s, i)
 			if !ok || ni <= i {
 				return len(s)
 			}
 			i = ni
 		case '\'':
-			ni := skipSingleQuoted(s, i)
+			ni := skipSingleQuotedBytes(s, i)
 			if ni <= i {
 				return len(s)
 			}
@@ -344,17 +620,17 @@ func skipBrackets(s string, i int) int {
 	return i
 }
 
-func skipToSemicolon(s string, i int) int {
+func skipToSemicolonBytes(s []byte, i int) int {
 	for i < len(s) {
 		switch s[i] {
 		case '"':
-			_, ni, ok := readQuoted(s, i)
+			ni, ok := skipQuotedBytes(s, i)
 			if !ok || ni <= i {
 				return len(s)
 			}
 			i = ni
 		case '\'':
-			ni := skipSingleQuoted(s, i)
+			ni := skipSingleQuotedBytes(s, i)
 			if ni <= i {
 				return len(s)
 			}
@@ -370,7 +646,7 @@ func skipToSemicolon(s string, i int) int {
 	return i
 }
 
-func skipSingleQuoted(s string, i int) int {
+func skipSingleQuotedBytes(s []byte, i int) int {
 	if i >= len(s) || s[i] != '\'' {
 		return i
 	}
@@ -388,17 +664,6 @@ func skipSingleQuoted(s string, i int) int {
 	return i
 }
 
-func textConstSpan(s string, i int) (int, bool) {
-	if i >= len(s) || (s[i] != 'T' && s[i] != 't') {
-		return i, false
-	}
-	end, ok := keywordEnd(s, i, "TextConst", false)
-	if !ok {
-		return i, false
-	}
-	return skipToSemicolon(s, end), true
-}
-
 func blankSpan(buf []byte, from, to int) {
 	if to > len(buf) {
 		to = len(buf)
@@ -410,87 +675,44 @@ func blankSpan(buf []byte, from, to int) {
 	}
 }
 
-// maskRdlcReportTag blanks the embedded layout tag <Report xmlns= so the
-// word Report is not read as a report named xmlns.
-func maskRdlcReportTag(text string) string {
-	const needle = "<report xmlns="
-	var buf []byte
-	for i := 0; i+len(needle) <= len(text); i++ {
-		if text[i] != '<' {
-			continue
-		}
-		if !strings.EqualFold(text[i:i+len(needle)], needle) {
-			continue
-		}
-		if buf == nil {
-			buf = []byte(text)
-		}
-		blankSpan(buf, i, i+len(needle))
-		i += len(needle) - 1
-	}
-	if buf == nil {
-		return text
-	}
-	return string(buf)
-}
-
-// maskTableData blanks permission entries such as TableData 81=rimd and
-// TableData "Sales Header"=r. A permission does not force a recompile.
-func maskTableData(text string) string {
-	buf := []byte(text)
-	walkCode(text, func(i int) int {
-		if i >= len(text) || (text[i] != 'T' && text[i] != 't') {
-			return i
-		}
-		end, ok := keywordEnd(text, i, "TableData", false)
-		if !ok {
-			return i
-		}
-		span := tableDataSpanEnd(text, end)
-		if span <= i {
-			return i
-		}
-		for j := i; j < span && j < len(buf); j++ {
-			if buf[j] != '\n' {
-				buf[j] = ' '
-			}
-		}
-		return span
-	})
-	return string(buf)
-}
-
-func tableDataSpanEnd(s string, i int) int {
-	i = skipHSpace(s, i)
+func tableDataSpanEndBytes(s []byte, i int) int {
+	i = skipHSpaceBytes(s, i)
 	if i >= len(s) {
 		return i
 	}
 	switch {
 	case s[i] == '"':
-		_, ni, ok := readQuoted(s, i)
+		ni, ok := skipQuotedBytes(s, i)
 		if !ok || ni <= i {
 			return len(s)
 		}
 		i = ni
 	case s[i] >= '0' && s[i] <= '9':
-		_, ni, ok := readInt(s, i)
+		_, ni, ok := readIntBytes(s, i)
 		if !ok {
 			return i
 		}
 		i = ni
 	default:
-		_, ni, ok := readIdent(s, i)
+		ni, ok := skipIdentBytes(s, i)
 		if !ok {
 			return i
 		}
 		i = ni
 	}
-	j := skipHSpace(s, i)
+	j := skipHSpaceBytes(s, i)
 	if j < len(s) && s[j] == '=' {
 		j++
-		j = skipHSpace(s, j)
+		j = skipHSpaceBytes(s, j)
 		for j < len(s) {
-			r, size := utf8.DecodeRuneInString(s[j:])
+			if s[j] < utf8.RuneSelf {
+				if asciiIdentTable[s[j]] != 1 {
+					break
+				}
+				j++
+				continue
+			}
+			r, size := utf8.DecodeRune(s[j:])
 			if !unicode.IsLetter(r) {
 				break
 			}
@@ -501,192 +723,226 @@ func tableDataSpanEnd(s string, i int) int {
 	return i
 }
 
-// walkCode visits indexes that are outside double-quoted identifiers and that
-// can start a keyword. fn returns the index to continue from. A result <= i
-// skips the rest of the current identifier, which cannot contain another keyword.
-func walkCode(text string, fn func(i int) int) {
-	i := 0
-	for i < len(text) {
-		if text[i] == '"' {
-			_, ni, _ := readQuoted(text, i)
-			if ni <= i {
-				i++
-			} else {
-				i = ni
-			}
-			continue
-		}
-		if !isASCIILetter(text[i]) || !atWordStart(text, i) {
-			i++
-			continue
-		}
-		next := fn(i)
-		if next <= i {
-			i++
-			for i < len(text) && isASCIIIdentCont(text[i]) {
-				i++
-			}
-			continue
-		}
-		i = next
+func trySymbolOrTyped(buf []byte, i, end int, prefix string, c *refCollector) int {
+	if next, ok := trySymbolAfter(buf, end, prefix, c); ok {
+		return next
 	}
+	if next, ok := tryTypedMatch(buf, i, end, prefix, false, c); ok {
+		return next
+	}
+	return i
 }
 
-func scanAt(s string, i int, add func(Ref), vars map[string]struct{}) (int, bool) {
-	idx := -1
-	if i < len(s) {
-		idx = letterIndex(s[i])
+func trySymbolAfter(buf []byte, end int, prefix string, c *refCollector) (int, bool) {
+	j := skipHSpaceBytes(buf, end)
+	if j+1 >= len(buf) || buf[j] != ':' || buf[j+1] != ':' {
+		return end, false
 	}
-	switch idx {
-	case 'c' - 'a', 'd' - 'a', 'f' - 'a', 'o' - 'a', 'p' - 'a', 'q' - 'a', 'r' - 'a', 's' - 'a', 't' - 'a', 'x' - 'a':
-	default:
-		return i, false
-	}
-	if idx == 's'-'a' {
-		if next, ok := trySourceField(s, i, add, vars); ok {
-			return next, true
-		}
-		return i, false
-	}
-	if next, ok := trySymbol(s, i, add); ok {
-		return next, true
-	}
-	if idx == 'o'-'a' {
-		if next, ok := tryEvent(s, i, add); ok {
-			return next, true
-		}
-	}
-	if idx == 't'-'a' {
-		if next, ok := tryTableNo(s, i, add); ok {
-			return next, true
-		}
-		if next, ok := tryRelation(s, i, add); ok {
-			return next, true
-		}
-	}
-	if next, ok := tryTyped(s, i, add); ok {
-		return next, true
-	}
-	return i, false
+	return addTargetBytes(buf, j+2, prefix, false, c)
 }
 
-func trySymbol(s string, i int, add func(Ref)) (int, bool) {
-	if !atWordStart(s, i) {
-		return i, false
-	}
-	idx := letterIndex(s[i])
-	if idx < 0 || len(symbolsByLetter[idx]) == 0 {
-		return i, false
-	}
-	bestLen := -1
-	bestPrefix := ""
-	bestEnd := i
-	for _, typ := range symbolsByLetter[idx] {
-		end, ok := keywordEnd(s, i, typ.Symbol, false)
-		if !ok || len(typ.Symbol) <= bestLen {
-			continue
-		}
-		j := skipHSpace(s, end)
-		if j+1 >= len(s) || s[j] != ':' || s[j+1] != ':' {
-			continue
-		}
-		bestLen = len(typ.Symbol)
-		bestPrefix = typ.Prefix
-		bestEnd = j + 2
-	}
-	if bestLen < 0 {
-		return i, false
-	}
-	return addTarget(s, bestEnd, bestPrefix, false, add)
-}
-
-// trySourceField matches SourceField=Table::Field. The name before :: is a
+// trySourceFieldAfter matches SourceField=Table::Field. The name before :: is a
 // table, including a multi-word name such as "CAL Test Enabled Codeunit".
 // The name after :: is a field, not an object. When that name is a
 // VariableName in the same object, it is the element variable; the table is
 // the SourceTable id already recorded on the element.
-func trySourceField(s string, i int, add func(Ref), vars map[string]struct{}) (int, bool) {
-	end, ok := keywordEnd(s, i, "SourceField", false)
-	if !ok {
-		return i, false
+func trySourceFieldAfter(buf []byte, i, end int, c *refCollector, vars *map[string]struct{}, varsReady *bool) int {
+	j := skipHSpaceBytes(buf, end)
+	if j >= len(buf) || buf[j] != '=' {
+		return i
 	}
-	j := skipHSpace(s, end)
-	if j >= len(s) || s[j] != '=' {
-		return i, false
-	}
-	name, after, ok := readSourceTable(s, j+1)
+	name, after, ok := readSourceTableBytes(buf, j+1)
 	if !ok {
-		return i, false
+		return i
 	}
 	raw := name
 	if strings.HasPrefix(name, "<") && strings.HasSuffix(name, ">") {
 		name = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(name, "<"), ">"))
 	}
 	if name != "" {
-		if _, skip := vars[strings.ToLower(raw)]; !skip {
-			if _, skip := vars[strings.ToLower(name)]; !skip {
-				add(Ref{Prefix: "t", Name: name})
+		if !*varsReady {
+			*vars = variableNamesMaskedBytes(buf)
+			*varsReady = true
+		}
+		if _, skip := (*vars)[strings.ToLower(raw)]; !skip {
+			if _, skip := (*vars)[strings.ToLower(name)]; !skip {
+				c.add(Ref{Prefix: "t", Name: name})
 			}
 		}
 	}
-	return skipSourceField(s, after), true
+	return skipSourceFieldBytes(buf, after)
 }
 
-func variableNames(s string) map[string]struct{} {
+// variableNamesMaskedBytes scans buf for VariableName= declarations while skipping
+// prose properties, TextConst values, and TableData permissions outside double quotes.
+// This is only invoked for files that actually contain SourceField=.
+func variableNamesMaskedBytes(buf []byte) map[string]struct{} {
 	names := map[string]struct{}{}
-	for i := 0; i < len(s); {
-		end, ok := keywordEnd(s, i, "VariableName", false)
-		if !ok {
-			i++
+	n := len(buf)
+	for i := 0; i < n; {
+		b := buf[i]
+		if b == '"' {
+			// Scan inside double-quoted segment for VariableName as well, matching
+			// the original full-text scan, while not matching prose/TableData inside quotes.
+			endQuote, _ := skipQuotedBytes(buf, i)
+			if endQuote <= i {
+				i++
+				continue
+			}
+			for k := i + 1; k < endQuote; k++ {
+				if (buf[k] == 'V' || buf[k] == 'v') && k+12 <= n {
+					if end, ok := keywordEndBytes(buf, k, "variablename", false); ok {
+						j := skipHSpaceBytes(buf, end)
+						if j < n && buf[j] == '=' {
+							if name, next, ok := readSourceTableNameBytes(buf, j+1); ok {
+								names[strings.ToLower(name)] = struct{}{}
+								if next > k {
+									k = next - 1
+								}
+							}
+						}
+					}
+				}
+			}
+			i = endQuote
 			continue
 		}
-		j := skipHSpace(s, end)
-		if j >= len(s) || s[j] != '=' {
-			i = end
+		if b == 'V' || b == 'v' {
+			if end, ok := keywordEndBytes(buf, i, "variablename", false); ok {
+				j := skipHSpaceBytes(buf, end)
+				if j < n && buf[j] == '=' {
+					if name, next, ok := readSourceTableNameBytes(buf, j+1); ok {
+						names[strings.ToLower(name)] = struct{}{}
+						i = next
+						continue
+					}
+					i = j + 1
+					continue
+				}
+				i = end
+				continue
+			}
+		}
+		if asciiIdentTable[b] == 1 && keywordFirstLetter[b] && atWordStartBytes(buf, i) {
+			j := i + 1
+			for j < n && asciiIdentTable[buf[j]] == 1 {
+				j++
+			}
+			if j == n || (buf[j] < utf8.RuneSelf && asciiIdentTable[buf[j]] == 0) {
+				if next := skipMaskedSpanIfAny(buf, i, j); next > i {
+					i = next
+					continue
+				}
+			}
+			for j < n && asciiIdentTable[buf[j]] != 0 {
+				j++
+			}
+			i = j
 			continue
 		}
-		name, next, ok := readSourceTableName(s, j+1)
-		if !ok {
-			i = j + 1
-			continue
-		}
-		names[strings.ToLower(name)] = struct{}{}
-		i = next
+		i++
 	}
 	return names
 }
 
-func readSourceTable(s string, i int) (string, int, bool) {
-	name, next, ok := readSourceTableName(s, i)
+func skipMaskedSpanIfAny(buf []byte, i, j int) int {
+	word := buf[i:j]
+	wlen := j - i
+	switch word[0] | 0x20 {
+	case 'a':
+		if (wlen == 9 && eqFoldASCIILower(word, "abouttext")) ||
+			(wlen == 10 && eqFoldASCIILower(word, "abouttitle")) ||
+			(wlen == 11 && eqFoldASCIILower(word, "abouttextml")) ||
+			(wlen == 12 && eqFoldASCIILower(word, "abouttitleml")) ||
+			(wlen == 21 && eqFoldASCIILower(word, "additionalsearchterms")) ||
+			(wlen == 23 && eqFoldASCIILower(word, "additionalsearchtermsml")) {
+			return skipProseOnly(buf, i, j)
+		}
+	case 'c':
+		if (wlen == 7 && eqFoldASCIILower(word, "caption")) ||
+			(wlen == 9 && eqFoldASCIILower(word, "captionml")) {
+			return skipProseOnly(buf, i, j)
+		}
+	case 'd':
+		if (wlen == 11 && eqFoldASCIILower(word, "description")) ||
+			(wlen == 13 && eqFoldASCIILower(word, "descriptionml")) {
+			return skipProseOnly(buf, i, j)
+		}
+	case 'i':
+		if (wlen == 17 && eqFoldASCIILower(word, "instructionaltext")) ||
+			(wlen == 19 && eqFoldASCIILower(word, "instructionaltextml")) {
+			return skipProseOnly(buf, i, j)
+		}
+	case 'o':
+		if (wlen == 12 && eqFoldASCIILower(word, "optionstring")) ||
+			(wlen == 13 && eqFoldASCIILower(word, "optioncaption")) ||
+			(wlen == 15 && eqFoldASCIILower(word, "optioncaptionml")) {
+			return skipProseOnly(buf, i, j)
+		}
+	case 'p':
+		if (wlen == 24 && eqFoldASCIILower(word, "promotedactioncategories")) ||
+			(wlen == 26 && eqFoldASCIILower(word, "promotedactioncategoriesml")) {
+			return skipProseOnly(buf, i, j)
+		}
+	case 'r':
+		if (wlen == 20 && eqFoldASCIILower(word, "requestfilterheading")) ||
+			(wlen == 22 && eqFoldASCIILower(word, "requestfilterheadingml")) {
+			return skipProseOnly(buf, i, j)
+		}
+	case 't':
+		if (wlen == 7 && eqFoldASCIILower(word, "tooltip")) ||
+			(wlen == 9 && eqFoldASCIILower(word, "tooltipml")) {
+			return skipProseOnly(buf, i, j)
+		}
+		if wlen == 9 && eqFoldASCIILower(word, "textconst") {
+			return skipToSemicolonBytes(buf, j)
+		}
+		if wlen == 9 && eqFoldASCIILower(word, "tabledata") {
+			return tableDataSpanEndBytes(buf, j)
+		}
+	}
+	return i
+}
+
+func skipProseOnly(buf []byte, i, end int) int {
+	j := skipHSpaceBytes(buf, end)
+	if j >= len(buf) || buf[j] != '=' {
+		return i
+	}
+	return skipProseValueBytes(buf, j+1)
+}
+
+func readSourceTableBytes(s []byte, i int) (string, int, bool) {
+	name, next, ok := readSourceTableNameBytes(s, i)
 	if !ok {
 		return "", i, false
 	}
-	j := skipHSpace(s, next)
+	j := skipHSpaceBytes(s, next)
 	if j+1 >= len(s) || s[j] != ':' || s[j+1] != ':' {
 		return "", i, false
 	}
 	return name, j + 2, true
 }
 
-func readSourceTableName(s string, i int) (string, int, bool) {
-	i = skipSpace(s, i)
+func readSourceTableNameBytes(s []byte, i int) (string, int, bool) {
+	i = skipSpaceBytes(s, i)
 	if i >= len(s) {
 		return "", i, false
 	}
 	if s[i] == '"' {
-		name, next, ok := readQuoted(s, i)
+		name, next, ok := readQuotedBytes(s, i)
 		if !ok || name == "" {
 			return "", i, false
 		}
 		return name, next, true
 	}
 	if s[i] == '<' {
-		rel := strings.IndexByte(s[i+1:], '>')
+		rel := bytes.IndexByte(s[i+1:], '>')
 		if rel < 0 {
 			return "", i, false
 		}
 		next := i + 1 + rel + 1
-		name := strings.TrimSpace(s[i:next])
+		name := strings.TrimSpace(string(s[i:next]))
 		if name == "<>" {
 			return "", i, false
 		}
@@ -695,28 +951,28 @@ func readSourceTableName(s string, i int) (string, int, bool) {
 	start := i
 	end := i
 	for {
-		_, next, ok := readObjectName(s, i)
+		next, ok := skipObjectNameBytes(s, i)
 		if !ok {
 			return "", start, false
 		}
 		end = next
-		j := skipHSpace(s, next)
+		j := skipHSpaceBytes(s, next)
 		if j >= len(s) || s[j] == ';' || s[j] == '}' || s[j] == '\n' || s[j] == '\r' || (j+1 < len(s) && s[j] == ':' && s[j+1] == ':') {
-			return strings.TrimSpace(s[start:end]), end, true
+			return strings.TrimSpace(string(s[start:end])), end, true
 		}
 		if isASCIILetter(s[j]) {
 			i = j
 			continue
 		}
-		return strings.TrimSpace(s[start:end]), end, true
+		return strings.TrimSpace(string(s[start:end])), end, true
 	}
 }
 
-func skipSourceField(s string, i int) int {
+func skipSourceFieldBytes(s []byte, i int) int {
 	for i < len(s) {
 		switch s[i] {
 		case '"':
-			_, ni, ok := readQuoted(s, i)
+			ni, ok := skipQuotedBytes(s, i)
 			if !ok || ni <= i {
 				return i
 			}
@@ -730,105 +986,91 @@ func skipSourceField(s string, i int) int {
 	return i
 }
 
-// tryEvent matches [EventSubscriber(ObjectType::Codeunit, 80, ...)].
+// tryEventAfter matches [EventSubscriber(ObjectType::Codeunit, 80, ...)].
 // The symbolic form ObjectType::Codeunit, CODEUNIT::"Sales-Post" is left for
-// trySymbol. Tables use ObjectType::Table; the name form uses DATABASE::.
-func tryEvent(s string, i int, add func(Ref)) (int, bool) {
-	end, ok := keywordEnd(s, i, "ObjectType", false)
-	if !ok {
-		return i, false
-	}
-	j := skipSpace(s, end)
+// trySymbolAfter. Tables use ObjectType::Table; the name form uses DATABASE::.
+func tryEventAfter(s []byte, i, end int, c *refCollector) (int, bool) {
+	j := skipSpaceBytes(s, end)
 	if j+1 >= len(s) || s[j] != ':' || s[j+1] != ':' {
 		return i, false
 	}
-	j = skipSpace(s, j+2)
-	typeName, j, ok := readIdent(s, j)
+	j = skipSpaceBytes(s, j+2)
+	typeStart := j
+	j, ok := skipIdentBytes(s, j)
 	if !ok {
 		return i, false
 	}
-	j = skipSpace(s, j)
+	typeEnd := j
+	j = skipSpaceBytes(s, j)
 	if j >= len(s) || s[j] != ',' {
 		return i, false
 	}
-	j = skipSpace(s, j+1)
-	id, next, ok := readInt(s, j)
+	j = skipSpaceBytes(s, j+1)
+	id, next, ok := readIntBytes(s, j)
 	if !ok {
 		return i, false
 	}
-	prefix, ok := PrefixForType(typeName)
+	prefix, ok := PrefixForType(string(s[typeStart:typeEnd]))
 	if !ok {
 		return i, false
 	}
-	add(Ref{Prefix: prefix, ID: id, Numeric: true})
+	c.add(Ref{Prefix: prefix, ID: id, Numeric: true})
 	return next, true
 }
 
-func tryTableNo(s string, i int, add func(Ref)) (int, bool) {
-	end, ok := keywordEnd(s, i, "TableNo", false)
-	if !ok {
-		return i, false
-	}
-	j := skipHSpace(s, end)
+func tryTableNoAfter(s []byte, i, end int, c *refCollector) (int, bool) {
+	j := skipHSpaceBytes(s, end)
 	if j >= len(s) || s[j] != '=' {
 		return i, false
 	}
-	j = skipHSpace(s, j+1)
-	id, next, ok := readInt(s, j)
+	j = skipHSpaceBytes(s, j+1)
+	id, next, ok := readIntBytes(s, j)
 	if !ok {
 		return i, false
 	}
-	add(Ref{Prefix: "t", ID: id, Numeric: true})
+	c.add(Ref{Prefix: "t", ID: id, Numeric: true})
 	return next, true
 }
 
-func tryRelation(s string, i int, add func(Ref)) (int, bool) {
-	end, ok := keywordEnd(s, i, "TableRelation", false)
-	if !ok {
-		return i, false
-	}
-	j := skipSpace(s, end)
+func tryRelationAfter(s []byte, i, end int, c *refCollector) (int, bool) {
+	j := skipSpaceBytes(s, end)
 	if j >= len(s) || s[j] != '=' {
 		return i, false
 	}
-	val, endVal := readRelationValue(s, j+1)
-	parseTableRelation(val, add)
+	val, endVal := readRelationValueBytes(s, j+1)
+	parseTableRelationBytes(val, c)
 	return endVal, true
 }
 
-func tryTyped(s string, i int, add func(Ref)) (int, bool) {
-	spec, end, ok := matchTypeWord(s, i)
+func tryTypedMatch(s []byte, i, end int, prefix string, numberOnly bool, c *refCollector) (int, bool) {
+	numeric, id, name, next, ok := readRefTargetBytes(s, end)
 	if !ok {
 		return i, false
 	}
-	numeric, id, name, next, ok := readRefTarget(s, end)
-	if !ok {
-		return i, false
-	}
-	if spec.numberOnly && !numeric {
+	if numberOnly && !numeric {
 		return i, false
 	}
 	// A number or a quoted name is a reference. An unquoted name is a reference
 	// only in a declaration (`: Record Customer` or `: TEMPORARY Record Customer`).
 	// That skips field names such as "Record ID", control names such as
 	// "Name=Page Time Sheet", and option values such as "::Codeunit THEN".
-	if !numeric && name != "" && !quotedAt(s, end) && !unquotedTypeNameAllowed(s, i) {
+	if !numeric && name != "" && !quotedAtBytes(s, end) && !unquotedTypeNameAllowedBytes(s, i) {
 		return i, false
 	}
 	if numeric {
-		add(Ref{Prefix: spec.prefix, ID: id, Numeric: true})
+		c.add(Ref{Prefix: prefix, ID: id, Numeric: true})
 	} else {
-		add(Ref{Prefix: spec.prefix, Name: name})
+		c.add(Ref{Prefix: prefix, Name: name})
 	}
 	return next, true
 }
 
-func quotedAt(s string, i int) bool {
-	i = skipHSpace(s, i)
+func quotedAtBytes(s []byte, i int) bool {
+	i = skipHSpaceBytes(s, i)
 	return i < len(s) && s[i] == '"'
 }
 
-func unquotedTypeNameAllowed(s string, keywordStart int) bool {
+func unquotedTypeNameAllowedBytes(s []byte, keywordStart int) bool {
 	j := keywordStart
 	for j > 0 && (s[j-1] == ' ' || s[j-1] == '\t' || s[j-1] == '\r') {
 		j--
@@ -841,43 +1083,25 @@ func unquotedTypeNameAllowed(s string, keywordStart int) bool {
 	}
 	wordEnd := j
 	for j > 0 {
-		r, size := utf8.DecodeLastRuneInString(s[:j])
+		prev := s[j-1]
+		if prev < utf8.RuneSelf {
+			if asciiIdentTable[prev] == 0 {
+				break
+			}
+			j--
+			continue
+		}
+		r, size := utf8.DecodeLastRune(s[:j])
 		if !isIdentCont(r) {
 			break
 		}
 		j -= size
 	}
-	return strings.EqualFold(s[j:wordEnd], "TEMPORARY")
+	return wordEnd-j == 9 && eqFoldASCIIBytes(s[j:wordEnd], "temporary")
 }
 
-func matchTypeWord(s string, i int) (typeWord, int, bool) {
-	var best typeWord
-	bestEnd := -1
-	idx := -1
-	if i < len(s) {
-		idx = letterIndex(s[i])
-	}
-	if idx < 0 {
-		return typeWord{}, i, false
-	}
-	for _, spec := range typeWordsByLetter[idx] {
-		end, ok := keywordEnd(s, i, spec.word, spec.glued)
-		if !ok {
-			continue
-		}
-		if end > bestEnd {
-			best = spec
-			bestEnd = end
-		}
-	}
-	if bestEnd < 0 {
-		return typeWord{}, i, false
-	}
-	return best, bestEnd, true
-}
-
-func addTarget(s string, i int, prefix string, numberOnly bool, add func(Ref)) (int, bool) {
-	numeric, id, name, next, ok := readRefTarget(s, i)
+func addTargetBytes(s []byte, i int, prefix string, numberOnly bool, c *refCollector) (int, bool) {
+	numeric, id, name, next, ok := readRefTargetBytes(s, i)
 	if !ok {
 		return i, false
 	}
@@ -885,57 +1109,57 @@ func addTarget(s string, i int, prefix string, numberOnly bool, add func(Ref)) (
 		return i, false
 	}
 	if numeric {
-		add(Ref{Prefix: prefix, ID: id, Numeric: true})
+		c.add(Ref{Prefix: prefix, ID: id, Numeric: true})
 	} else {
-		add(Ref{Prefix: prefix, Name: name})
+		c.add(Ref{Prefix: prefix, Name: name})
 	}
 	return next, true
 }
 
-// parseTableRelation reads targets from a TableRelation value, including
+// parseTableRelationBytes reads targets from a TableRelation value, including
 // IF / ELSE chains. CONST values inside conditions are not targets.
 // WHERE filters are skipped. The table is the name before the field dot:
 // Customer.No. and "Sales Header"."No.".
-func parseTableRelation(val string, add func(Ref)) {
+func parseTableRelationBytes(val []byte, c *refCollector) {
 	i := 0
 	for guard := 0; guard < 10000 && i < len(val); guard++ {
 		start := i
-		i = skipSpace(val, i)
+		i = skipSpaceBytes(val, i)
 		if i >= len(val) {
 			return
 		}
-		if next, ok := matchKeyword(val, i, "IF"); ok {
-			i = skipSpace(val, next)
+		if next, ok := keywordEndBytes(val, i, "if", false); ok {
+			i = skipSpaceBytes(val, next)
 			if i < len(val) && val[i] == '(' {
-				i = skipBalanced(val, i)
+				i = skipBalancedBytes(val, i)
 			}
 			if i == start {
 				return
 			}
 			continue
 		}
-		numeric, id, name, next, ok := readRefTarget(val, i)
+		numeric, id, name, next, ok := readRefTargetBytes(val, i)
 		if !ok {
 			return
 		}
 		if numeric {
-			add(Ref{Prefix: "t", ID: id, Numeric: true})
+			c.add(Ref{Prefix: "t", ID: id, Numeric: true})
 		} else {
-			add(Ref{Prefix: "t", Name: name})
+			c.add(Ref{Prefix: "t", Name: name})
 		}
-		i = skipSpace(val, next)
+		i = skipSpaceBytes(val, next)
 		if i < len(val) && val[i] == '.' {
-			i = skipField(val, i+1)
-			i = skipSpace(val, i)
+			i = skipFieldBytes(val, i+1)
+			i = skipSpaceBytes(val, i)
 		}
-		if next, ok := matchKeyword(val, i, "WHERE"); ok {
-			i = skipSpace(val, next)
+		if next, ok := keywordEndBytes(val, i, "where", false); ok {
+			i = skipSpaceBytes(val, next)
 			if i < len(val) && val[i] == '(' {
-				i = skipBalanced(val, i)
+				i = skipBalancedBytes(val, i)
 			}
-			i = skipSpace(val, i)
+			i = skipSpaceBytes(val, i)
 		}
-		if next, ok := matchKeyword(val, i, "ELSE"); ok {
+		if next, ok := keywordEndBytes(val, i, "else", false); ok {
 			i = next
 			continue
 		}
@@ -943,13 +1167,13 @@ func parseTableRelation(val string, add func(Ref)) {
 	}
 }
 
-func readRelationValue(s string, i int) (string, int) {
+func readRelationValueBytes(s []byte, i int) ([]byte, int) {
 	start := i
 	depth := 0
 	for i < len(s) {
 		switch s[i] {
 		case '"':
-			_, ni, ok := readQuoted(s, i)
+			ni, ok := skipQuotedBytes(s, i)
 			if !ok || ni <= i {
 				return s[start:], len(s)
 			}
@@ -974,29 +1198,29 @@ func readRelationValue(s string, i int) (string, int) {
 	return s[start:], i
 }
 
-func skipField(s string, i int) int {
-	i = skipSpace(s, i)
+func skipFieldBytes(s []byte, i int) int {
+	i = skipSpaceBytes(s, i)
 	if i >= len(s) {
 		return i
 	}
 	if s[i] == '"' {
-		_, ni, ok := readQuoted(s, i)
+		ni, ok := skipQuotedBytes(s, i)
 		if !ok || ni <= i {
 			return len(s)
 		}
 		return ni
 	}
-	_, ni, ok := readIdent(s, i)
+	ni, ok := skipIdentBytes(s, i)
 	if !ok {
 		return i
 	}
 	i = ni
 	for i < len(s) && s[i] == '.' {
 		j := i + 1
-		if j >= len(s) || !isIdentStartAt(s, j) || isRelationKeyword(s, j) {
+		if j >= len(s) || !isIdentStartAtBytes(s, j) || isRelationKeywordBytes(s, j) {
 			return j
 		}
-		_, ni, ok = readIdent(s, j)
+		ni, ok = skipIdentBytes(s, j)
 		if !ok {
 			return j
 		}
@@ -1005,20 +1229,18 @@ func skipField(s string, i int) int {
 	return i
 }
 
-func isRelationKeyword(s string, i int) bool {
-	_, ok := matchKeyword(s, i, "ELSE")
-	if ok {
+func isRelationKeywordBytes(s []byte, i int) bool {
+	if _, ok := keywordEndBytes(s, i, "else", false); ok {
 		return true
 	}
-	_, ok = matchKeyword(s, i, "WHERE")
-	if ok {
+	if _, ok := keywordEndBytes(s, i, "where", false); ok {
 		return true
 	}
-	_, ok = matchKeyword(s, i, "IF")
+	_, ok := keywordEndBytes(s, i, "if", false)
 	return ok
 }
 
-func skipBalanced(s string, i int) int {
+func skipBalancedBytes(s []byte, i int) int {
 	if i >= len(s) || s[i] != '(' {
 		return i
 	}
@@ -1026,7 +1248,7 @@ func skipBalanced(s string, i int) int {
 	for i < len(s) {
 		switch s[i] {
 		case '"':
-			_, ni, ok := readQuoted(s, i)
+			ni, ok := skipQuotedBytes(s, i)
 			if !ok || ni <= i {
 				return len(s)
 			}
@@ -1047,108 +1269,166 @@ func skipBalanced(s string, i int) int {
 	return i
 }
 
-func readRefTarget(s string, i int) (numeric bool, id int, name string, next int, ok bool) {
-	i = skipHSpace(s, i)
+func readRefTargetBytes(s []byte, i int) (numeric bool, id int, name string, next int, ok bool) {
+	i = skipHSpaceBytes(s, i)
 	if i >= len(s) {
 		return false, 0, "", i, false
 	}
 	if s[i] == '"' {
-		name, next, ok = readQuoted(s, i)
+		name, next, ok = readQuotedBytes(s, i)
 		if !ok || name == "" {
 			return false, 0, "", i, false
 		}
 		return false, 0, name, next, true
 	}
 	if s[i] >= '0' && s[i] <= '9' {
-		id, next, ok = readInt(s, i)
+		id, next, ok = readIntBytes(s, i)
 		if !ok {
 			return false, 0, "", i, false
 		}
 		return true, id, "", next, true
 	}
-	name, next, ok = readObjectName(s, i)
+	next, ok = skipObjectNameBytes(s, i)
 	if !ok {
 		return false, 0, "", i, false
 	}
-	return false, 0, name, next, true
+	return false, 0, string(s[i:next]), next, true
 }
 
-// readObjectName reads an unquoted object name. '/' and '-' stay inside the
+// skipObjectNameBytes reads an unquoted object name. '/' and '-' stay inside the
 // name so Country/Region and To-do are not split into Country and To.
-func readObjectName(s string, i int) (string, int, bool) {
-	start := i
-	_, next, ok := readIdent(s, i)
+func skipObjectNameBytes(s []byte, i int) (int, bool) {
+	next, ok := skipIdentBytes(s, i)
 	if !ok {
-		return "", i, false
+		return i, false
 	}
 	for next < len(s) && (s[next] == '/' || s[next] == '-') {
-		_, after, ok := readIdent(s, next+1)
+		after, ok := skipIdentBytes(s, next+1)
 		if !ok {
 			break
 		}
 		next = after
 	}
-	return s[start:next], next, true
+	return next, true
 }
 
-func readQuoted(s string, i int) (string, int, bool) {
+func skipQuotedBytes(s []byte, i int) (int, bool) {
+	if i >= len(s) || s[i] != '"' {
+		return i, false
+	}
+	i++
+	for i < len(s) {
+		rel := bytes.IndexByte(s[i:], '"')
+		if rel < 0 {
+			return len(s), false
+		}
+		i += rel
+		if i+1 < len(s) && s[i+1] == '"' {
+			i += 2
+			continue
+		}
+		return i + 1, true
+	}
+	return i, false
+}
+
+func readQuotedBytes(s []byte, i int) (string, int, bool) {
 	if i >= len(s) || s[i] != '"' {
 		return "", i, false
 	}
+	start := i + 1
+	rel := bytes.IndexByte(s[start:], '"')
+	if rel < 0 {
+		return "", len(s), false
+	}
+	pos := start + rel
+	// Fast path: no doubled quotes inside the quoted identifier.
+	if pos+1 >= len(s) || s[pos+1] != '"' {
+		return string(bytes.TrimSpace(s[start:pos])), pos + 1, true
+	}
 	var b strings.Builder
-	i++
+	b.Write(s[start:pos])
+	b.WriteByte('"')
+	i = pos + 2
 	for i < len(s) {
-		if s[i] != '"' {
-			b.WriteByte(s[i])
-			i++
-			continue
+		rel = bytes.IndexByte(s[i:], '"')
+		if rel < 0 {
+			return "", len(s), false
 		}
+		b.Write(s[i : i+rel])
+		i += rel
 		if i+1 < len(s) && s[i+1] == '"' {
 			b.WriteByte('"')
 			i += 2
 			continue
 		}
-		i++
-		return strings.TrimSpace(b.String()), i, true
+		return strings.TrimSpace(b.String()), i + 1, true
 	}
 	return "", i, false
 }
 
-func readIdent(s string, i int) (string, int, bool) {
-	if !isIdentStartAt(s, i) {
-		return "", i, false
+func skipIdentBytes(s []byte, i int) (int, bool) {
+	if i >= len(s) {
+		return i, false
 	}
-	start := i
-	_, size := utf8.DecodeRuneInString(s[i:])
-	i += size
+	c := s[i]
+	if c < utf8.RuneSelf {
+		if asciiIdentTable[c] != 1 && c != '_' {
+			return i, false
+		}
+		i++
+	} else {
+		r, size := utf8.DecodeRune(s[i:])
+		if !isIdentStart(r) {
+			return i, false
+		}
+		i += size
+	}
 	for i < len(s) {
-		r, size := utf8.DecodeRuneInString(s[i:])
+		c = s[i]
+		if c < utf8.RuneSelf {
+			if asciiIdentTable[c] == 0 {
+				break
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRune(s[i:])
 		if !isIdentCont(r) {
 			break
 		}
 		i += size
 	}
-	return s[start:i], i, true
+	return i, true
 }
 
-func readInt(s string, i int) (int, int, bool) {
+func readIntBytes(s []byte, i int) (int, int, bool) {
 	if i >= len(s) || s[i] < '0' || s[i] > '9' {
 		return 0, i, false
 	}
 	j := i
+	n := 0
 	for j < len(s) && s[j] >= '0' && s[j] <= '9' {
+		if j-i >= 18 {
+			// Fall back to strconv.Atoi for overflow checking on huge digit runs.
+			for j < len(s) && s[j] >= '0' && s[j] <= '9' {
+				j++
+			}
+			v, err := strconv.Atoi(string(s[i:j]))
+			if err != nil {
+				return 0, i, false
+			}
+			return v, j, true
+		}
+		n = n*10 + int(s[j]-'0')
 		j++
-	}
-	n, err := strconv.Atoi(s[i:j])
-	if err != nil {
-		return 0, i, false
 	}
 	return n, j, true
 }
 
-func keywordEnd(s string, i int, kw string, allowDigit bool) (int, bool) {
-	n := len(kw)
-	if i+n > len(s) || !atWordStart(s, i) || !hasKeywordPrefix(s[i:i+n], kw) {
+func keywordEndBytes(s []byte, i int, lowerKW string, allowDigit bool) (int, bool) {
+	n := len(lowerKW)
+	if i+n > len(s) || !atWordStartBytes(s, i) || !eqFoldASCIIBytes(s[i:i+n], lowerKW) {
 		return i, false
 	}
 	end := i + n
@@ -1163,12 +1443,12 @@ func keywordEnd(s string, i int, kw string, allowDigit bool) (int, bool) {
 			}
 			return i, false
 		}
-		if isASCIILetter(c) || c == '_' {
+		if asciiIdentTable[c] != 0 {
 			return i, false
 		}
 		return end, true
 	}
-	r, _ := utf8.DecodeRuneInString(s[end:])
+	r, _ := utf8.DecodeRune(s[end:])
 	if unicode.IsDigit(r) {
 		if allowDigit {
 			return end, true
@@ -1181,69 +1461,59 @@ func keywordEnd(s string, i int, kw string, allowDigit bool) (int, bool) {
 	return end, true
 }
 
-func hasKeywordPrefix(s, kw string) bool {
-	for i := 0; i < len(kw); i++ {
-		a := s[i]
-		b := kw[i]
-		if a == b {
+// eqFoldASCIILower compares an ASCII-letter slice b against a same-length lowercase ASCII literal.
+func eqFoldASCIILower(b []byte, lower string) bool {
+	for i := 0; i < len(lower); i++ {
+		if (b[i] | 0x20) != lower[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// eqFoldASCIIBytes compares b against a same-length lowercase ASCII string (which may contain non-letters).
+func eqFoldASCIIBytes(b []byte, lower string) bool {
+	if len(b) != len(lower) {
+		return false
+	}
+	for i := 0; i < len(lower); i++ {
+		a := b[i]
+		c := lower[i]
+		if a == c {
 			continue
 		}
-		if a >= 'A' && a <= 'Z' {
-			a += 'a' - 'A'
-		}
-		if b >= 'A' && b <= 'Z' {
-			b += 'a' - 'A'
-		}
-		if a == b && a < utf8.RuneSelf {
+		if a >= 'A' && a <= 'Z' && a+('a'-'A') == c {
 			continue
-		}
-		if a >= utf8.RuneSelf || b >= utf8.RuneSelf {
-			return strings.EqualFold(s, kw)
 		}
 		return false
 	}
 	return true
 }
 
-func letterIndex(b byte) int {
-	if b >= 'a' && b <= 'z' {
-		return int(b - 'a')
-	}
-	if b >= 'A' && b <= 'Z' {
-		return int(b - 'A')
-	}
-	return -1
-}
-
 func isASCIILetter(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
 
-func isASCIIIdentCont(b byte) bool {
-	return isASCIILetter(b) || (b >= '0' && b <= '9') || b == '_'
-}
-
-func matchKeyword(s string, i int, kw string) (int, bool) {
-	return keywordEnd(s, i, kw, false)
-}
-
-func atWordStart(s string, i int) bool {
+func atWordStartBytes(s []byte, i int) bool {
 	if i <= 0 {
 		return true
 	}
 	prev := s[i-1]
 	if prev < utf8.RuneSelf {
-		return prev != '_' && !isASCIILetter(prev) && (prev < '0' || prev > '9')
+		return asciiIdentTable[prev] == 0
 	}
-	r, _ := utf8.DecodeLastRuneInString(s[:i])
+	r, _ := utf8.DecodeLastRune(s[:i])
 	return !isIdentCont(r)
 }
 
-func isIdentStartAt(s string, i int) bool {
+func isIdentStartAtBytes(s []byte, i int) bool {
 	if i >= len(s) {
 		return false
 	}
-	r, _ := utf8.DecodeRuneInString(s[i:])
+	if s[i] < utf8.RuneSelf {
+		return asciiIdentTable[s[i]] == 1 || s[i] == '_'
+	}
+	r, _ := utf8.DecodeRune(s[i:])
 	return isIdentStart(r)
 }
 
@@ -1255,9 +1525,17 @@ func isIdentCont(r rune) bool {
 	return r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r)
 }
 
-func skipSpace(s string, i int) int {
+func skipSpaceBytes(s []byte, i int) int {
 	for i < len(s) {
-		r, size := utf8.DecodeRuneInString(s[i:])
+		c := s[i]
+		if c < utf8.RuneSelf {
+			if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f' {
+				i++
+				continue
+			}
+			return i
+		}
+		r, size := utf8.DecodeRune(s[i:])
 		if !unicode.IsSpace(r) {
 			return i
 		}
@@ -1266,7 +1544,7 @@ func skipSpace(s string, i int) int {
 	return i
 }
 
-func skipHSpace(s string, i int) int {
+func skipHSpaceBytes(s []byte, i int) int {
 	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
 		i++
 	}
